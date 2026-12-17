@@ -19,6 +19,7 @@ class Price:
     price: float
     currency: str
     url: str
+    is_dlc: bool = False
 
 
 def get_json(url, **params):
@@ -34,32 +35,58 @@ def steam(game):
         "https://store.steampowered.com/api/storesearch/",
         term=game, cc=COUNTRY.lower(), l="en",
     )
-    results = []
-    app_ids = []
-    for item in data.get("items", []):
-        price = item.get("price")
-        if not price:  # free-to-play / unreleased items have no price
-            continue
-        kind = "sub" if item.get("type") == "sub" else "app"  # "sub" = package
-        if kind == "app":
-            app_ids.append(item.get("id"))
-        results.append(Price(
-            store="Steam",
-            title=item.get("name"),
-            price=price.get("final") / 100,
-            currency=price.get("currency", CURRENCY),
-            url=f"https://store.steampowered.com/{kind}/{item.get('id')}",
-        ))
-        if len(results) >= MAX_PER_STORE:
-            break
+    # Priced games/DLC only (skip packages and anything free or unreleased)
+    items = [i for i in data.get("items", []) if i.get("price") and i.get("type") != "sub"]
+    if not items:
+        return []
 
-    # Editions like "Ultimate Edition" are often bundles, which Steam's search
-    # doesn't return. If this lookup fails we still keep the results above.
+    # The main game: exact title match if there is one, otherwise the top result
+    wanted = normalise(game)
+    base = next((i for i in items if normalise(i.get("name") or "") == wanted), items[0])
+    base_title = normalise(base.get("name") or "")
+
+    # Keep only the main game and DLC that Steam lists as belonging to it
     try:
-        results += steam_editions(app_ids)
+        dlc_ids = steam_dlc_ids(base["id"])
+    except Exception as e:
+        print(f" !!! steam DLC lookup failed: {e}", file=sys.stderr)
+        dlc_ids = set()
+
+    results = []
+    for item in items:
+        if item["id"] == base["id"] or item["id"] in dlc_ids:
+            price = item["price"]
+            results.append(Price(
+                store="Steam",
+                title=item.get("name"),
+                price=price.get("final") / 100,
+                currency=price.get("currency", CURRENCY),
+                url=f"https://store.steampowered.com/app/{item['id']}",
+                is_dlc=item["id"] != base["id"],
+            ))
+
+    # Editions/bundles (e.g. "Ultimate Edition") listed on the MAIN game's page only.
+    # Bundles that only appear on other products' pages (like a DLC's page) are ignored.
+    try:
+        results += [
+            e for e in steam_editions([base["id"]])
+            if normalise(e.title).startswith(base_title)  # skip bundles named after other games
+        ]
     except Exception as e:
         print(f" !!! steam bundle/edition lookup failed: {e}", file=sys.stderr)
     return results
+
+
+def steam_dlc_ids(app_id):
+    """IDs of the DLC that Steam lists for this game."""
+    data = get_json(
+        "https://store.steampowered.com/api/appdetails",
+        appids=app_id, cc=COUNTRY.lower(),
+    )
+    info = data.get(str(app_id)) or {}
+    if not info.get("success"):
+        raise ValueError("Steam returned no details for the main game")
+    return {int(d) for d in (info.get("data") or {}).get("dlc", [])}
 
 
 def steam_editions(app_ids):
@@ -99,12 +126,12 @@ def steam_editions(app_ids):
     return editions
 
 
-def gog(game):
+def gog_search(game, product_types, is_dlc):
     data = get_json(
         "https://catalog.gog.com/v1/catalog",
         query=f"like:{game}",
         order="desc:score",
-        productType="in:game,pack",
+        productType=product_types,
         countryCode=COUNTRY,
         locale="en-GB",
         currencyCode=CURRENCY,
@@ -121,7 +148,24 @@ def gog(game):
             price=float(money.get("amount")),
             currency=money.get("currency", CURRENCY),
             url=f"https://www.gog.com/game/{p.get('slug', '')}",
+            is_dlc=is_dlc,
         ))
+    return results
+
+
+def gog(game):
+    results = gog_search(game, "in:game,pack", is_dlc=False)
+    if not results:
+        return []
+
+    # On GOG, DLC is a separate product type. Keep only DLC named after the main
+    # game (the shortest game title found is treated as the main game's name).
+    base_title = min((normalise(r.title) for r in results), key=len)
+    try:
+        dlc = gog_search(game, "in:dlc", is_dlc=True)
+        results += [d for d in dlc if normalise(d.title).startswith(base_title)]
+    except Exception as e:
+        print(f" !!! gog DLC lookup failed: {e}", file=sys.stderr)
     return results
 
 
@@ -143,6 +187,10 @@ def collect_prices(game):
 
 
 # GROUPING / CHOOSING
+
+def label(title, is_dlc):
+    return f"{title} (DLC)" if is_dlc else title
+
 
 def normalise(title):
     """'Cyberpunk 2077\u2122: Ultimate Edition' -> 'cyberpunk 2077 ultimate edition'"""
@@ -170,7 +218,7 @@ def choose_groups(groups):
 
     print("\nMultiple versions found:\n")
     for i, group in enumerate(groups, 1):
-        title = next(iter(group.values())).title
+        title = label(next(iter(group.values())).title, any(p.is_dlc for p in group.values()))
         stores = " | ".join(f"{s} {SYMBOL}{p.price:.2f}" for s, p in group.items())
         print(f"{i:>2}) {title}\n      {stores}")
 
@@ -201,7 +249,7 @@ def main():
     print(f"\n{'Store':<20} {'Price':>10} Matched title")
     print("-" * 70)
     for p in prices:
-        print(f"{p.store:<20} {SYMBOL}{p.price:>9.2f} {p.title}")
+        print(f"{p.store:<20} {SYMBOL}{p.price:>9.2f} {label(p.title, p.is_dlc)}")
 
     cheapest = prices[0]
     print(f"\nCheapest option: {cheapest.store} - {SYMBOL}{cheapest.price:.2f}")
