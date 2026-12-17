@@ -12,7 +12,6 @@ CHEAPSHARK_API_URL = "https://www.cheapshark.com/api/1.0"
 @dataclass
 class Price:
     store: str
-    game: str
     title: str
     price: float
     currency: str
@@ -26,7 +25,7 @@ def get_json(url, **params):
 #PROVIDERS#
 def steam(game):
     data=get_json("https://store.steampowered.com/api/storesearch/", 
-    term=game, cc="COUNTRY.lower()", l="en")
+    term=game, cc=COUNTRY.lower(), l="en")
 
     for item in data.get("items", []):
         price = item.get("price")
